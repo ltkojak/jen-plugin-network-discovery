@@ -120,7 +120,10 @@ def _stub_jen_plugin_api():
     plugin_api.register_search_provider = lambda *a, **k: calls["search"].append(a)
     plugin_api.register_investigation_provider = lambda *a, **k: calls["investigation"].append((a, k))
     plugin_api.assert_subnet_access = lambda subnet_id: True
-    plugin_api.ACTIVE_LEASE4 = "state = 0 AND expire > NOW()"
+    plugin_api.leases4 = list
+    plugin_api.leases4_of_subnet = lambda subnet_id: []
+    plugin_api.leases4_of_mac = lambda mac: []
+    plugin_api.reservations4 = list
 
     def normalize_mac(raw):
         import re as _re
@@ -792,9 +795,7 @@ def main():
         "_run_scan_job: the run start, the finish stamp and every result's discovered_at are UTC_TIMESTAMP(); no NOW()",
     )
     with open(os.path.join(ROOT, "plugin.py"), encoding="utf-8") as src:
-        check(
-            "NOW()" not in src.read(), "plugin.py: NOW() appears nowhere (the lease predicate is Jen's ACTIVE_LEASE4)"
-        )
+        check("NOW()" not in src.read(), "plugin.py: NOW() appears nowhere (what a current lease is, Jen decides)")
 
     # ── 1.3.3: a result row that names a client carries Jen's Investigate link (MAC, else the address) ──
     try:
@@ -1037,18 +1038,70 @@ def main():
         "_investigate: a host the operator marked known is no longer a warning",
     )
 
-    # ── 1.3.1: the scan treats only a CURRENT lease as in Kea (Jen's ACTIVE_LEASE4, never a bare state = 0) ──
+    # ── 1.3.1 / 1.4.0: the scan asks Jen for the CURRENT leases and the reservations; it spells no SQL of Kea's ──
     q = load_plugin()
     _stub_jen_plugin_api()
-    kfdb = FakeDB(lambda sql, params: [{"ip": "10.0.0.7", "mac_hex": "AABBCCDDEE07"}] if "FROM lease4" in sql else [])
-    q._get_kea_db = lambda: kfdb
+    q._leases4_of_subnet = lambda subnet_id: [
+        {"ip": "10.0.0.7", "hostname": "", "mac_hex": "AABBCCDDEE07", "subnet_id": 1}
+    ]
+    q._reservations4 = list
     lease_ips, lease_macs, _res_ips, _res_macs = q._load_kea(1)
-    lease_sql = next(s for s, _ in kfdb.log if "FROM lease4" in s)
-    check(
-        "state = 0 AND expire > NOW()" in lease_sql and "state=0" not in lease_sql,
-        f"_load_kea: the lease query asks for a current lease, not a bare state = 0 (got {lease_sql!r})",
-    )
     check(lease_ips == {"10.0.0.7"} and lease_macs == {"aa:bb:cc:dd:ee:07"}, "_load_kea: the rows are read as before")
+    with open(os.path.join(ROOT, "plugin.py"), encoding="utf-8") as src:
+        plugin_src = src.read()
+    check(
+        not any(w in plugin_src for w in ("lease4", "FROM hosts", "get_kea_db", "ACTIVE_LEASE4")),
+        "plugin.py: the source contains none of lease4, FROM hosts, get_kea_db, ACTIVE_LEASE4",
+    )
+
+    # the rows are filtered as the SQL filtered them: one that must go and one that must stay, per condition
+    calls_seen = []
+    q._leases4_of_subnet = lambda subnet_id: (
+        calls_seen.append(subnet_id)
+        or [
+            {"ip": "", "hostname": "", "mac_hex": "AABBCCDDEE01", "subnet_id": 1},  # no address: its MAC still counts
+            {"ip": "10.0.0.8", "hostname": "", "mac_hex": "", "subnet_id": 1},  # no MAC: its address still counts
+            {"ip": "10.0.0.9", "hostname": "", "mac_hex": "AABBCC", "subnet_id": 1},  # not twelve digits: dropped
+            {"ip": "10.0.0.10", "hostname": "h", "mac_hex": "AABBCCDDEE0A", "subnet_id": 1},
+        ]
+    )
+    q._reservations4 = lambda: [
+        {
+            "ip": "10.0.0.20",
+            "hostname": "",
+            "ident_hex": "AABBCCDDEE20",
+            "ident_type": 0,
+            "subnet_id": 1,
+        },  # this subnet
+        {"ip": "10.0.0.21", "hostname": "", "ident_hex": "AABBCCDDEE21", "ident_type": 0, "subnet_id": None},  # global
+        {
+            "ip": "10.9.0.22",
+            "hostname": "",
+            "ident_hex": "AABBCCDDEE22",
+            "ident_type": 0,
+            "subnet_id": 2,
+        },  # another subnet
+        {"ip": "", "hostname": "x", "ident_hex": "AABBCCDDEE23", "ident_type": 0, "subnet_id": 1},  # no address
+        {
+            "ip": "10.0.0.24",
+            "hostname": "",
+            "ident_hex": "01AABBCCDDEE24",
+            "ident_type": 1,
+            "subnet_id": 1,
+        },  # a client id
+        {"ip": "10.0.0.25", "hostname": "", "ident_hex": "AABBCC", "ident_type": 0, "subnet_id": 1},  # not a MAC
+    ]
+    lease_ips, lease_macs, res_ips, res_macs = q._load_kea(1)
+    check(calls_seen == [1], f"_load_kea: the leases are asked for this subnet only (got {calls_seen})")
+    check(
+        lease_ips == {"10.0.0.8", "10.0.0.9", "10.0.0.10"} and lease_macs == {"aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:0a"},
+        f"_load_kea: lease rows: the address when present, the MAC when it has twelve digits (got {lease_ips}, {lease_macs})",
+    )
+    check(
+        res_ips == {"10.0.0.20", "10.0.0.21", "10.0.0.24", "10.0.0.25"}
+        and res_macs == {"aa:bb:cc:dd:ee:20", "aa:bb:cc:dd:ee:21", "aa:bb:cc:dd:ee:23"},
+        f"_load_kea: reservations of this subnet and global ones; a MAC only of type 0 with twelve digits (got {res_ips}, {res_macs})",
+    )
 
     # ── 1.3.2: a scan thread that cannot be started leaves nothing live ──
     r = load_plugin()
@@ -1267,8 +1320,12 @@ def main():
         def close(self):
             pass
 
+    def _kea_read_fails(*a, **k):
+        raise RuntimeError("Kea is not answering")
+
     n._get_db = _Down
-    n._get_kea_db = _Down
+    n._leases4_of_subnet = _kea_read_fails
+    n._reservations4 = _kea_read_fails
     for name, call, empty in (
         ("_load_kea", lambda strict: n._load_kea(1, strict=strict), (set(), set(), set(), set())),
         ("_load_ipam", lambda strict: n._load_ipam(1, strict=strict), ({}, {})),
@@ -1325,7 +1382,8 @@ def main():
     job_db = FakeDB()
     sent = []
     n._get_db = lambda: job_db
-    n._get_kea_db = _Down
+    n._leases4_of_subnet = _kea_read_fails
+    n._reservations4 = _kea_read_fails
     scans = []
     n._scan_subnet = lambda cidr: (
         scans.append(cidr) or {"hosts": [{"ip": "10.0.0.5", "mac": "", "hostname": "leased-host"}]}

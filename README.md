@@ -6,7 +6,7 @@ Scan your subnets and account for every device on them. Finds every live host on
 
 ## Requirements
 
-- [Jen](https://github.com/ltkojak/jen-kea) v5.68.0 or later (v1.2.x runs on 5.65.10+)
+- [Jen](https://github.com/ltkojak/jen-kea) v7.3.0 or later (v1.3.x runs on 5.68.0+)
 - `nmap` on the Jen host. Jen's Docker image already has it. On a systemd host Settings → Plugins offers a superadmin an **Install nmap** button (through Jen's root-run plugin service). On any other host that page shows the command and you run it yourself:
   ```bash
   sudo apt install nmap

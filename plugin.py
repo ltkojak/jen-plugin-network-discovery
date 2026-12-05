@@ -159,17 +159,16 @@ def _get_db():
     return get_jen_db()
 
 
-def _get_kea_db():
-    from jen.plugin_api import get_kea_db
+def _leases4_of_subnet(subnet_id):
+    from jen.plugin_api import leases4_of_subnet
 
-    return get_kea_db()
+    return leases4_of_subnet(subnet_id)
 
 
-def _active_lease4():
-    """Jen's one definition of a CURRENT lease (state 0 AND not past its expiry) - never spelled here (Jen 5.68.0, Q153)."""
-    from jen.plugin_api import ACTIVE_LEASE4
+def _reservations4():
+    from jen.plugin_api import reservations4
 
-    return ACTIVE_LEASE4
+    return reservations4()
 
 
 def _subnet_map():
@@ -450,37 +449,23 @@ def _load_kea(subnet_id, strict=False):
     Only a type-0 (hw-address) identifier is a MAC. A read that fails is
     four empty sets for a reader and `_CrossReferenceFailed` for a scan."""
     lease_ips, lease_macs, res_ips, res_macs = set(), set(), set(), set()
-    kdb = None
     try:
-        kdb = _get_kea_db()
-        with kdb.cursor() as cur:
-            cur.execute(
-                f"SELECT inet_ntoa(address) AS ip, HEX(hwaddr) AS mac_hex FROM lease4 WHERE {_active_lease4()} AND subnet_id=%s",  # nosec B608 - a fixed constant
-                (subnet_id,),
-            )
-            for row in cur.fetchall():
-                if row["ip"]:
-                    lease_ips.add(row["ip"])
-                if row.get("mac_hex") and len(row["mac_hex"]) == 12:
-                    lease_macs.add(_hex_to_mac(row["mac_hex"]))
-            cur.execute(
-                "SELECT inet_ntoa(ipv4_address) AS ip, HEX(dhcp_identifier) AS ident_hex, "
-                "dhcp_identifier_type AS ident_type FROM hosts "
-                "WHERE dhcp4_subnet_id=%s OR dhcp4_subnet_id=0 OR dhcp4_subnet_id IS NULL",
-                (subnet_id,),
-            )
-            for row in cur.fetchall():
-                if row["ip"]:
-                    res_ips.add(row["ip"])
-                if row.get("ident_hex") and row.get("ident_type") == 0 and len(row["ident_hex"]) == 12:
-                    res_macs.add(_hex_to_mac(row["ident_hex"]))
+        for row in _leases4_of_subnet(subnet_id):
+            if row["ip"]:
+                lease_ips.add(row["ip"])
+            if row.get("mac_hex") and len(row["mac_hex"]) == 12:
+                lease_macs.add(_hex_to_mac(row["mac_hex"]))
+        for row in _reservations4():
+            if row["subnet_id"] is not None and str(row["subnet_id"]) != str(subnet_id):
+                continue
+            if row["ip"]:
+                res_ips.add(row["ip"])
+            if row.get("ident_hex") and row.get("ident_type") == 0 and len(row["ident_hex"]) == 12:
+                res_macs.add(_hex_to_mac(row["ident_hex"]))
     except Exception as e:
         logger.error(f"Network Discovery: Kea cross-reference error: {e}")
         if strict:
             raise _CrossReferenceFailed("Kea's leases and reservations") from e
-    finally:
-        if kdb:
-            kdb.close()
     return lease_ips, lease_macs, res_ips, res_macs
 
 

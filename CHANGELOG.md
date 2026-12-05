@@ -1,5 +1,21 @@
 # Network Discovery Plugin — Changelog
 
+## [1.4.0] - 2026-12-05
+
+Network Discovery reads Kea's leases and reservations through Jen (7.3.0) and no longer from Kea's MySQL tables. It works where Kea keeps them in PostgreSQL, in a lease file or in its configuration file, and not only where Kea uses MySQL. No scan, classification or alert logic changed. `plugin_api` (3) and every migration are unchanged.
+
+### Changed: the scan asks Jen for the leases and the reservations
+
+The scan checks every host it finds against Kea's current leases and reservations for the subnet. It used to read the `lease4` and `hosts` tables of Kea's MySQL database itself. It now asks Jen for the current leases of the subnet and for every IPv4 reservation, and keeps the same rows as before: a lease that has an address or a hardware address, and the reservations of this subnet and the global ones, where a hardware address counts only when the reservation is identified by one. What counts as a current lease is Jen's one definition, not a copy kept in the plugin.
+
+On an install where Kea keeps its reservations in its configuration file, the scan now also sees those reservations. On a MySQL install the reservations kept in Kea's configuration file are seen as well as the ones in the table.
+
+A read that fails is handled as it was: a page that reads Kea gets an empty answer, and a scan stops with "Kea's leases and reservations" named as what could not be read, rather than judging hosts against nothing.
+
+### Changed: requires Jen 7.3.0
+
+`requires_jen` is 7.3.0, the first Jen that answers these two questions for every place Kea can keep them. The manifest declares `kea_stores` as `sql` and `api`.
+
 ## [1.3.7] - 2026-11-22
 
 The changes to Discovery's two pages and to its description that came out of the look over Jen's pages on 7.2.0-beta.5 (V30, V52, V54, and that report's additions 4 and 11). No scan, classification or alert logic changed. `requires_jen` (5.68.0), `plugin_api` (3) and every migration are unchanged.
