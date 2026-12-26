@@ -1,5 +1,33 @@
 # Network Discovery Plugin — Changelog
 
+## [1.5.0] - 2026-12-25
+
+Network Discovery gains a passive view of IPv6. It needs Jen 7.4.0 (`requires_jen`), where a plugin can read kea-dhcp6's leases and reservations; `plugin_api` (3) is unchanged and there is no migration. With IPv6 off in Jen nothing changes: the page is byte for byte the page of 1.4.0 and the IPv6 page does not exist (404).
+
+### Added: IPv6 on the network, a passive view
+
+An IPv6 prefix cannot be swept: a single /64 holds more addresses than any scan could visit. So this is not a scan. The new page (**Network → Discovery → IPv6 on the network**, shown while IPv6 is on in Jen) puts two things Jen can already read side by side: what kea-dhcp6 knows (its current leases and its reservations, through Jen) and the IPv6 neighbor table of the Jen host (`ip -6 neigh show`, one command with a fixed argument list, run as the same unprivileged user that reads the IPv4 neighbor table; no new privilege). It sends nothing and stores nothing; it is computed when the page is opened.
+
+A device in the neighbor table that kea-dhcp6 does not know is the finding: "On the network, not from DHCP", with its hardware address. Where Jen knows an IPv4 client of the same hardware address (a lease or a reservation), the row links to it and the device is not counted as unknown. A device kea-dhcp6 knows shows its lease or reservation, and whether the neighbor table has it too. A lease kea-dhcp6 holds only by DUID is joined to its neighbor entry by the address. A delegated prefix is shown with its length. Every row carries the Investigate link.
+
+A link-local address (`fe80::/10`) is shown as such beside the device's known addresses, and is never counted as a device of its own when the same hardware address has a known address. A hardware address seen only at a link-local address is listed and marked so.
+
+### The page is scoped by the IPv6 subnet, before anything is matched
+
+An account restricted to some subnets sees the leases, reservations and neighbor entries of the IPv6 subnets it may see and nothing of the rest: a row is never built from a fact the account may not see. An address in no IPv6 subnet Jen knows, and a device seen only at a link-local address, is for accounts that see every subnet.
+
+### When something could not be read
+
+If Jen could not read what kea-dhcp6 holds, a device on the network is listed as "On the network" and is not called "not from DHCP", and the page says why. If the neighbor table could not be read, the page says so and lists what kea-dhcp6 knows. A failed read is never taken for "none".
+
+### Never a sweep
+
+A source test (`tests/test_q285_plugins_pure.py::TestDiscoveryNeverSweeps`, in Jen's tree) refuses, in this plugin, any network object of IPv6, any `.hosts()` walk of one, any `-6` handed to a command that is not `ip -6 neigh show`, any IPv6 socket and any multicast address.
+
+### The read of IPAM Lite's entries names its family
+
+From IPAM Lite 1.10.0 its table also holds entries of IPv6 subnets. An IPv6 subnet id and an IPv4 subnet id are two numberings, and a scan is of an IPv4 subnet: with IPAM Lite 1.10.0 installed, an entry for an address in IPv6 subnet 1 would have been read as an entry of IPv4 subnet 1, and a scanned host could have been classified by it. The read a scan is judged against now asks for IPv4 (`family=4`). An IPAM Lite before 1.10.0 has no such column (MySQL error 1054) and holds IPv4 only; there the read falls back to the one it always was, so the two plugins can be updated in either order. Any other failure of the read is still a failed read, and a scan stops on it as before.
+
 ## [1.4.0] - 2026-12-05
 
 Network Discovery reads Kea's leases and reservations through Jen (7.3.0) and no longer from Kea's MySQL tables. It works where Kea keeps them in PostgreSQL, in a lease file or in its configuration file, and not only where Kea uses MySQL. No scan, classification or alert logic changed. `plugin_api` (3) and every migration are unchanged.

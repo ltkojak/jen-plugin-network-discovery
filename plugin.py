@@ -41,6 +41,34 @@ Each host gets ONE status, first match wins:
 
 The old `in_kea` / `rogue` columns are kept and derived (rogue means
 unknown) so nothing that read them breaks.
+
+IPv6: a passive view, never a scan (v1.5.0)
+───────────────────────────────────────────
+An IPv6 prefix cannot be swept (a /64 holds 2^64 addresses) and this
+plugin never tries: there is no loop over an IPv6 prefix, no ping
+sweep, no multicast probe and no nmap run for IPv6 anywhere in this
+file, and `tests/test_q285_plugins_discovery.py` reads the source to
+keep it so. What the IPv6 page shows, only while IPv6 is on in Jen, is
+what is already known without sending a packet:
+
+  * the hosts kea-dhcp6 knows: its current leases and its reservations,
+    through `jen.plugin_api` (`leases6`, `reservations6`);
+  * the IPv6 neighbor table of the Jen host (`ip -6 neigh show`, list
+    arguments, no shell, the same unprivileged read `_neighbour_table`
+    makes for IPv4), which holds the devices the host has exchanged
+    traffic with on a link it is attached to.
+
+A device in the neighbor table that kea-dhcp6 does not know is the
+finding: "on the network, not from DHCP". It is shown with its
+hardware address, and when the same hardware address is an IPv4 client
+Jen knows, it is linked to that and is not counted as unknown. A
+link-local address (fe80::/10) is shown as such; a hardware address
+that has a known address is one device with its link-local address
+beside it, never an unknown device of its own. Nothing is stored and
+nothing alerts: the page is computed when it is opened (`passive_rows`).
+A subnet-restricted account sees only what is in the IPv6 subnets it
+may see, judged BEFORE anything is matched, so a host in a subnet it
+may not see changes nothing it is shown.
 """
 
 import contextlib
@@ -54,7 +82,7 @@ import subprocess
 import threading
 from datetime import datetime, timedelta, timezone
 
-from flask import Blueprint, flash, jsonify, make_response, redirect, render_template, request, url_for
+from flask import Blueprint, abort, flash, jsonify, make_response, redirect, render_template, request, url_for
 from flask_login import current_user, login_required
 
 from jen.plugin_api import is_admin_or_above, is_superadmin, require_write
@@ -175,6 +203,61 @@ def _subnet_map():
     from jen.plugin_api import subnet_map
 
     return subnet_map()
+
+
+def _ipv6_on():
+    """(1.5.0) Is IPv6 on in Jen? The one question this plugin asks before it does anything IPv6. Jen's own answer fails closed
+    (off) when the setting cannot be read."""
+    from jen.plugin_api import ipv6_enabled
+
+    return bool(ipv6_enabled())
+
+
+def _leases6():
+    from jen.plugin_api import leases6
+
+    return leases6()
+
+
+def _reservations6():
+    from jen.plugin_api import reservations6
+
+    return reservations6()
+
+
+def _subnet6_map():
+    from jen.plugin_api import subnet6_map
+
+    return subnet6_map()
+
+
+def _subnet6_for_ip(address):
+    from jen.plugin_api import subnet6_for_ip
+
+    return subnet6_for_ip(address)
+
+
+def _leases4_of_macs(macs):
+    from jen.plugin_api import leases4_of_macs
+
+    return leases4_of_macs(macs)
+
+
+def _can4(subnet_id):
+    from jen.plugin_api import can_access_subnet
+
+    return bool(can_access_subnet(subnet_id))
+
+
+def _can6(subnet6_id):
+    """(1.5.0) May the session user see something in IPv6 subnet `subnet6_id`? Jen's own rule (`can_access_subnet6`: the pair, or
+    the IPv6 subnet given to the account by its own id). None (an address in no IPv6 subnet Jen knows, kea-dhcp6's global
+    reservations) is for accounts that can see every subnet."""
+    if subnet6_id is None:
+        return _can4(None)
+    from jen.plugin_api import can_access_subnet6
+
+    return bool(can_access_subnet6(subnet6_id))
 
 
 def _accessible_subnets():
@@ -472,6 +555,13 @@ def _load_kea(subnet_id, strict=False):
 _NO_SUCH_TABLE = 1146  # MySQL / MariaDB: the table does not exist
 
 
+def _is_unknown_column(error):
+    """Pure: True when `error` is MySQL/MariaDB's "unknown column" (1054), however the driver carries the code."""
+    args = getattr(error, "args", ())
+    code = args[0] if args else None
+    return code == 1054 or getattr(error, "errno", None) == 1054
+
+
 def _load_ipam(subnet_id, strict=False):
     """(ips, macs) of IPAM Lite static/planned entries for this subnet —
     read directly from its table when the plugin is installed; ({} , {})
@@ -483,11 +573,22 @@ def _load_ipam(subnet_id, strict=False):
     try:
         db = _get_db()
         with db.cursor() as cur:
-            cur.execute(
-                "SELECT ip, mac, label, entry_status FROM ipam_static_entries "
-                "WHERE subnet_kind='kea' AND subnet_id=%s AND entry_status IN ('static','planned')",
-                (subnet_id,),
-            )
+            try:
+                # (Q285) IPAM Lite 1.10.0 stores the family with every row: an IPv6 subnet id is another numbering, and a scan is of an IPv4 subnet
+                cur.execute(
+                    "SELECT ip, mac, label, entry_status FROM ipam_static_entries "
+                    "WHERE subnet_kind='kea' AND subnet_id=%s AND family=4 AND entry_status IN ('static','planned')",
+                    (subnet_id,),
+                )
+            except Exception as e:
+                if not _is_unknown_column(e):
+                    raise
+                # an IPAM Lite before 1.10.0 has no such column, and no IPv6 row either
+                cur.execute(
+                    "SELECT ip, mac, label, entry_status FROM ipam_static_entries "
+                    "WHERE subnet_kind='kea' AND subnet_id=%s AND entry_status IN ('static','planned')",
+                    (subnet_id,),
+                )
             for row in cur.fetchall():
                 label = row.get("label") or ""
                 ips[row["ip"]] = label
@@ -1577,6 +1678,388 @@ def api_scan_status(subnet_id):
     finally:
         if db:
             db.close()
+
+
+# ── IPv6: the passive view (v1.5.0) ──────────────────────────────────────────────
+# Nothing below sends a packet. It reads what kea-dhcp6 holds and what the Jen host's kernel already knows.
+
+_NEIGH6_DEAD = ("FAILED", "INCOMPLETE", "NONE")
+
+PASSIVE_STATUS_LABELS = {
+    "unknown": "On the network, not from DHCP",
+    "ipv4": "On the network, an IPv4 client Jen knows",
+    "unjudged": "On the network",
+    "lease": "kea-dhcp6 lease",
+    "reservation": "kea-dhcp6 reservation",
+}
+PASSIVE_STATUS_ICONS = {
+    "unknown": "triangle-alert",
+    "ipv4": "circle-check",
+    "unjudged": "circle",
+    "lease": "circle-check",
+    "reservation": "circle-check",
+}
+_PASSIVE_ORDER = ("unknown", "unjudged", "ipv4", "reservation", "lease")
+PASSIVE_KEA_UNREAD = (
+    "Jen could not read what kea-dhcp6 holds, so a device seen on the network is not judged: whether it is from DHCP is "
+    "not known. The details are in Jen's log."
+)
+PASSIVE_NEIGH_UNREAD = (
+    "The IPv6 neighbor table of the Jen host could not be read, so the list holds only what kea-dhcp6 knows and "
+    "cannot show a device that is on the network and not from DHCP."
+)
+PASSIVE_V4_UNREAD = (
+    "Jen could not read Kea's IPv4 leases and reservations, so a device kea-dhcp6 does not know is not judged: it may "
+    "be an IPv4 client."
+)
+
+
+def _text6(value):
+    """Pure: an IPv6 address in its compressed spelling (a zone is dropped), or '' for anything that is not one."""
+    try:
+        return str(ipaddress.IPv6Address(str(value or "").strip().split("%", 1)[0]))
+    except ValueError:
+        return ""
+
+
+def _prefix6(value, length):
+    """Pure: a delegated prefix as 'prefix/length' with the prefix compressed, or '' when the prefix is not an IPv6 address."""
+    text = str(value or "").strip()
+    if "/" in text:
+        text, _slash, length = text.partition("/")
+    addr = _text6(text)
+    return f"{addr}/{length}" if addr else ""
+
+
+def _colon_hex(hexed):
+    hexed = str(hexed or "").lower()
+    return ":".join(hexed[i : i + 2] for i in range(0, len(hexed), 2))
+
+
+def parse_neighbors6(text):
+    """Pure: `ip -6 neigh show` output -> [{"address", "dev", "mac", "state", "router", "link_local"}], one per entry that
+    carries a hardware address. A line looks like '2001:db8::5 dev eth0 lladdr aa:bb:cc:dd:ee:ff router STALE'. An entry with
+    no `lladdr`, or one the kernel gave up on (FAILED, INCOMPLETE), names no device and is left out; so is a multicast address
+    (a permanent entry of the host's own, never a device). The address is compressed."""
+    out = []
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) < 4 or "lladdr" not in parts:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(parts[0].split("%", 1)[0])
+        except ValueError:
+            continue
+        state = parts[-1].upper()
+        i = parts.index("lladdr")
+        mac = parts[i + 1].lower() if i + 1 < len(parts) else ""
+        if addr.is_multicast or state in _NEIGH6_DEAD or len(mac) != 17 or mac.count(":") != 5:
+            continue
+        dev = parts[parts.index("dev") + 1] if "dev" in parts and parts.index("dev") + 1 < len(parts) else ""
+        out.append(
+            {
+                "address": str(addr),
+                "dev": dev,
+                "mac": mac,
+                "state": state,
+                "router": "router" in parts[i + 2 :],
+                "link_local": addr.is_link_local,
+            }
+        )
+    return out
+
+
+def passive_rows(
+    leases, reservations, neighbors, ipv4_by_mac, subnet6_of, can6, subnet6_map, kea_read=True, ipv4_read=True
+):
+    """Pure: the rows of the IPv6 page, one per DEVICE, from what kea-dhcp6 holds (`leases`, `reservations`: the rows of
+    `jen.plugin_api.leases6` and `reservations6`) and what the Jen host's neighbor table holds (`neighbors`: `parse_neighbors6`).
+
+    Scope first. Every fact is judged on its own IPv6 subnet with the caller's predicate `can6` before it is used for anything:
+    a lease or a reservation on its `subnet_id`, a neighbor entry on the subnet its address is in (`subnet6_of`). A fact the
+    caller may not see does not exist here: it is not listed, and it neither makes a device "known" nor joins two devices. A
+    link-local address is in no subnet, so it is shown only beside something of the same hardware address the caller may see,
+    or to a caller who may see what has no subnet (`can6(None)`).
+
+    One device is everything joined by a hardware address, a DUID or an address: a lease kea-dhcp6 recorded a hardware address
+    with joins that address's neighbor entries; a neighbor entry for the very address of a DUID-only lease joins the DUID.
+
+    Status, the first that holds: `lease`, `reservation` (kea-dhcp6 knows it); else it is only in the neighbor table:
+    `unjudged` when kea-dhcp6 could not be read (`kea_read` False) or, for a device kea-dhcp6 does not know, the IPv4 side
+    could not be (`ipv4_read` False); `ipv4` when its hardware address is an IPv4 client Jen knows (`ipv4_by_mac`, already
+    scoped by the caller); else `unknown`: on the network, not from DHCP. A device whose only addresses are link-local is
+    marked `link_local_only`; it is `unknown` only by the same rule, never because of the link-local address alone when
+    the hardware address has a known address."""
+    facts = []  # (tokens that identify the device, the fact)
+    for row in leases or ():
+        sid = row.get("subnet_id")
+        if not can6(sid):
+            continue
+        is_pd = row.get("lease_type") == "IA_PD"
+        text = _prefix6(row.get("address"), row.get("prefix_len")) if is_pd else _text6(row.get("address"))
+        if not text:
+            continue
+        mac = _colon_hex(row.get("mac_hex")) if len(str(row.get("mac_hex") or "")) == 12 else ""
+        duid = _colon_hex(row.get("duid_hex"))
+        tokens = [t for t in (f"mac:{mac}" if mac else "", f"duid:{duid}" if duid else "", f"addr:{text}") if t]
+        facts.append(
+            (
+                tokens,
+                {
+                    "from": "lease",
+                    "address": text,
+                    "mac": mac,
+                    "duid": duid,
+                    "subnet_id": sid,
+                    "hostname": row.get("hostname") or "",
+                },
+            )
+        )
+    for row in reservations or ():
+        sid = row.get("subnet_id")
+        if not can6(sid):
+            continue
+        hexed = str(row.get("ident_hex") or "")
+        mac = _colon_hex(hexed) if row.get("ident_type") == 0 and len(hexed) == 12 else ""
+        duid = _colon_hex(hexed) if row.get("ident_type") == 1 else ""
+        texts = [_text6(a) for a in (row.get("addresses") or ())] + [
+            _prefix6(p, "") for p in (row.get("prefixes") or ())
+        ]
+        texts = [t for t in texts if t] or [""]
+        for text in texts:
+            tokens = [
+                t
+                for t in (f"mac:{mac}" if mac else "", f"duid:{duid}" if duid else "", f"addr:{text}" if text else "")
+                if t
+            ]
+            if not tokens:
+                continue
+            facts.append(
+                (
+                    tokens,
+                    {
+                        "from": "reservation",
+                        "address": text,
+                        "mac": mac,
+                        "duid": duid,
+                        "subnet_id": sid,
+                        "hostname": row.get("hostname") or "",
+                    },
+                )
+            )
+    visible_macs = {f["mac"] for _tokens, f in facts if f["mac"]}
+    held = []
+    for entry in neighbors or ():
+        if entry["link_local"]:
+            held.append(entry)
+            continue
+        sid = subnet6_of(entry["address"])
+        if not can6(sid):
+            continue
+        visible_macs.add(entry["mac"])
+        facts.append(
+            (
+                [f"mac:{entry['mac']}", f"addr:{entry['address']}"],
+                {
+                    "from": "neighbor",
+                    "address": entry["address"],
+                    "mac": entry["mac"],
+                    "duid": "",
+                    "subnet_id": sid,
+                    "hostname": "",
+                    "link_local": False,
+                    "state": entry["state"],
+                    "router": entry["router"],
+                    "dev": entry["dev"],
+                },
+            )
+        )
+    sees_unattributed = bool(can6(None))
+    for entry in held:
+        if entry["mac"] not in visible_macs and not sees_unattributed:
+            continue
+        facts.append(
+            (
+                [f"mac:{entry['mac']}"],
+                {
+                    "from": "neighbor",
+                    "address": entry["address"],
+                    "mac": entry["mac"],
+                    "duid": "",
+                    "subnet_id": None,
+                    "hostname": "",
+                    "link_local": True,
+                    "state": entry["state"],
+                    "router": entry["router"],
+                    "dev": entry["dev"],
+                },
+            )
+        )
+
+    parent = {}
+
+    def find(token):
+        parent.setdefault(token, token)
+        while parent[token] != token:
+            parent[token] = parent[parent[token]]
+            token = parent[token]
+        return token
+
+    for tokens, _fact in facts:
+        first = find(tokens[0])
+        for token in tokens[1:]:
+            parent[find(token)] = first
+    groups = {}
+    for tokens, fact in facts:
+        groups.setdefault(find(tokens[0]), []).append(fact)
+
+    rows = []
+    for members in groups.values():
+        sources = {f["from"] for f in members}
+        macs = sorted({f["mac"] for f in members if f["mac"]})
+        addresses = []
+        for f in members:
+            if not f["address"]:
+                continue
+            found = next((a for a in addresses if a["text"] == f["address"]), None)
+            if found is None:
+                found = {"text": f["address"], "link_local": bool(f.get("link_local")), "sources": []}
+                addresses.append(found)
+            if f["from"] not in found["sources"]:
+                found["sources"].append(f["from"])
+        addresses.sort(key=lambda a: (a["link_local"], a["text"]))
+        known4 = [hit for mac in macs for hit in (ipv4_by_mac or {}).get(mac, [])]
+        if "lease" in sources:
+            status = "lease"
+        elif "reservation" in sources:
+            status = "reservation"
+        elif not kea_read:
+            status = "unjudged"
+        elif known4:
+            status = "ipv4"
+        elif not ipv4_read:
+            status = "unjudged"
+        else:
+            status = "unknown"
+        neigh = [f for f in members if f["from"] == "neighbor"]
+        subnet_ids = sorted({f["subnet_id"] for f in members if f["subnet_id"] is not None})
+        rows.append(
+            {
+                "macs": macs,
+                "duids": sorted({f["duid"] for f in members if f["duid"]}),
+                "who": macs[0]
+                if macs
+                else next((f["duid"] for f in members if f["duid"]), "") or (addresses[0]["text"] if addresses else ""),
+                "hostname": next((f["hostname"] for f in members if f["hostname"]), ""),
+                "addresses": addresses,
+                "status": status,
+                "on_link": bool(neigh),
+                "router": any(f.get("router") for f in neigh),
+                "link_local_only": bool(neigh) and all(a["link_local"] for a in addresses),
+                "subnets": [(subnet6_map.get(sid) or {}).get("name") or f"IPv6 subnet {sid}" for sid in subnet_ids],
+                "ipv4": known4,
+            }
+        )
+    rows.sort(
+        key=lambda r: (_PASSIVE_ORDER.index(r["status"]), r["addresses"][0]["text"] if r["addresses"] else "", r["who"])
+    )
+    return rows
+
+
+def _neighbor_table6():
+    """`ip -6 neigh show` on the Jen host, parsed (`parse_neighbors6`), or None when it could not be read. List arguments, no
+    shell, no privilege beyond the one `_neighbour_table` already uses for IPv4, and nothing is sent: it is a read of what the
+    kernel already holds."""
+    ip_bin = _ip_binary()
+    if not ip_bin:
+        return None
+    try:
+        result = subprocess.run([ip_bin, "-6", "neigh", "show"], capture_output=True, text=True, timeout=10)
+    except Exception as e:
+        logger.warning(f"Network Discovery: could not read the IPv6 neighbor table: {type(e).__name__}")
+        return None
+    if result.returncode != 0:
+        return None
+    return parse_neighbors6(result.stdout)
+
+
+def _ipv4_known(macs):
+    """`({mac: [{"ip", "subnet"}]}, read)`: the IPv4 clients Jen knows by these hardware addresses - Kea's current IPv4 leases
+    and its IPv4 reservations - each only when the caller may see its IPv4 subnet. `read` is False when either could not be
+    read: "could not ask" is never "not an IPv4 client"."""
+    macs = sorted({m for m in macs if m})
+    out = {}
+    if not macs:
+        return out, True
+    names = _subnet_map()
+    try:
+        by_hex = _leases4_of_macs(macs)
+        reservations = _reservations4()
+    except Exception as e:
+        logger.warning(f"Network Discovery: the IPv4 side could not be read for the IPv6 page: {type(e).__name__}")
+        return {}, False
+
+    def add(mac, ip, sid):
+        if not ip or not _can4(sid):
+            return
+        entry = {"ip": ip, "subnet": (names.get(sid) or {}).get("name") or ""}
+        if entry not in out.setdefault(mac, []):
+            out[mac].append(entry)
+
+    for mac in macs:
+        for lease in by_hex.get(mac.replace(":", "").upper(), []):
+            add(mac, lease.get("ip"), lease.get("subnet_id"))
+    wanted = {mac.replace(":", "").upper(): mac for mac in macs}
+    for row in reservations:
+        mac = wanted.get(str(row.get("ident_hex") or "").upper()) if row.get("ident_type") == 0 else None
+        if mac:
+            add(mac, row.get("ip"), row.get("subnet_id"))
+    return out, True
+
+
+@bp.route("/ipv6")
+@login_required
+def passive6():
+    """(1.5.0) The IPv6 page: passive, computed when it is opened, nothing stored, nothing sent. Not there while IPv6 is off in Jen."""
+    if not _ipv6_on():
+        abort(404)
+    notes = []
+    kea_read = True
+    leases, reservations = [], []
+    try:
+        leases = _leases6()
+        reservations = _reservations6()
+    except Exception as e:
+        logger.warning(f"Network Discovery: kea-dhcp6 could not be read for the IPv6 page: {type(e).__name__}")
+        leases, reservations, kea_read = [], [], False
+        notes.append(PASSIVE_KEA_UNREAD)
+    neighbors = _neighbor_table6()
+    if neighbors is None:
+        neighbors = []
+        notes.append(PASSIVE_NEIGH_UNREAD)
+    ipv4_by_mac, ipv4_read = _ipv4_known({n["mac"] for n in neighbors})
+    if not ipv4_read and neighbors:
+        notes.append(PASSIVE_V4_UNREAD)
+    rows = passive_rows(
+        leases,
+        reservations,
+        neighbors,
+        ipv4_by_mac,
+        _subnet6_for_ip,
+        _can6,
+        _subnet6_map(),
+        kea_read=kea_read,
+        ipv4_read=ipv4_read,
+    )
+    return render_template(
+        "network_discovery/passive6.html",
+        rows=rows,
+        notes=notes,
+        unknown_count=sum(1 for r in rows if r["status"] == "unknown"),
+        on_link_count=sum(1 for r in rows if r["on_link"]),
+        status_labels=PASSIVE_STATUS_LABELS,
+        status_icons=PASSIVE_STATUS_ICONS,
+    )
 
 
 # ── Search provider (v1.2.0, plugin API v3) ───────────────────────────────────

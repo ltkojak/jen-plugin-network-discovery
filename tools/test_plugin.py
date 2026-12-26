@@ -13,6 +13,7 @@ Run: `python3 tools/test_plugin.py` (exit 1 on the first failing check).
 import functools
 import importlib.util
 import ipaddress
+import json
 import os
 import pathlib
 import sys
@@ -20,6 +21,18 @@ import types
 from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+class _Aborted(Exception):
+    """What the stub `flask.abort` raises (1.5.0: the IPv6 page is a 404 while IPv6 is off in Jen)."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _abort(code):
+    raise _Aborted(code)
 
 
 def _stub_modules():
@@ -39,6 +52,7 @@ def _stub_modules():
     for name in ("flash", "jsonify", "make_response", "redirect", "render_template", "url_for"):
         setattr(flask, name, lambda *a, **k: None)
     flask.request = None
+    flask.abort = _abort
     sys.modules["flask"] = flask
     fl = types.ModuleType("flask_login")
     fl.current_user = types.SimpleNamespace(username="tester", role="superadmin")
@@ -124,6 +138,15 @@ def _stub_jen_plugin_api():
     plugin_api.leases4_of_subnet = lambda subnet_id: []
     plugin_api.leases4_of_mac = lambda mac: []
     plugin_api.reservations4 = list
+    # 1.5.0 - the IPv6 names the plugin imports lazily; IPv6 is off unless a check turns it on
+    plugin_api.ipv6_enabled = lambda: False
+    plugin_api.leases6 = list
+    plugin_api.reservations6 = list
+    plugin_api.subnet6_map = dict
+    plugin_api.subnet6_for_ip = lambda address: None
+    plugin_api.can_access_subnet6 = lambda subnet6_id: True
+    plugin_api.can_access_subnet = lambda subnet_id: True
+    plugin_api.leases4_of_macs = lambda macs: {}
 
     def normalize_mac(raw):
         import re as _re
@@ -173,6 +196,9 @@ def load_plugin():
     # 1.3.6 (BG3): a scan job reads the neighbor table before nmap. No check runs the `ip` of the machine the harness is
     # on: "no `ip` command" is the default here, and the checks that are about `ip` put their own stand-in back.
     mod._ip_binary = lambda: None
+    # 1.5.0 - every copy starts with IPv6 off in Jen; the checks of the IPv6 page put the real function back
+    mod._ipv6_on_real = mod._ipv6_on
+    mod._ipv6_on = lambda: False
     return mod
 
 
@@ -1940,6 +1966,504 @@ def main():
             "export_results" not in results_of({"status": "done", "finished_at": None}, [], True),
             "results.html for a scan that found no host: no export link",
         )
+
+    # ── 1.5.0: IPv6 on the network, a passive view ───────────────────────────────────────────────────────────────────────
+    v = load_plugin()
+    _stub_jen_plugin_api()
+    api6 = sys.modules["jen.plugin_api"]
+    neigh6 = (
+        "2001:0db8:0001:0000:0000:0000:0000:0010 dev eth0 lladdr AA:BB:CC:DD:EE:01 REACHABLE\n"
+        "fe80::1 dev eth0 lladdr aa:bb:cc:dd:ee:fe router STALE\n"
+        "fe80::10%eth0 dev eth0 lladdr aa:bb:cc:dd:ee:01 DELAY\n"
+        "2001:db8:1::20 dev eth0 FAILED\n"
+        "2001:db8:1::21 dev eth0 lladdr aa:bb:cc:dd:ee:21 FAILED\n"
+        "2001:db8:1::22 dev eth0 lladdr aa:bb:cc:dd:ee:22 INCOMPLETE\n"
+        "ff02::1 dev eth0 lladdr 33:33:00:00:00:01 NOARP\n"
+        "10.1.0.5 dev eth0 lladdr aa:bb:cc:dd:ee:09 REACHABLE\n"
+        "2001:db8:1::30 dev eth0 lladdr short STALE\n"
+        "garbage\n"
+    )
+    parsed6 = v.parse_neighbors6(neigh6)
+    check(
+        parsed6
+        == [
+            {
+                "address": "2001:db8:1::10",
+                "dev": "eth0",
+                "mac": "aa:bb:cc:dd:ee:01",
+                "state": "REACHABLE",
+                "router": False,
+                "link_local": False,
+            },
+            {
+                "address": "fe80::1",
+                "dev": "eth0",
+                "mac": "aa:bb:cc:dd:ee:fe",
+                "state": "STALE",
+                "router": True,
+                "link_local": True,
+            },
+            {
+                "address": "fe80::10",
+                "dev": "eth0",
+                "mac": "aa:bb:cc:dd:ee:01",
+                "state": "DELAY",
+                "router": False,
+                "link_local": True,
+            },
+        ],
+        f"parse_neighbors6: one entry for each device, compressed; FAILED, INCOMPLETE, a multicast entry, an IPv4 line and a bad hardware address are left out (got {parsed6})",
+    )
+    check(
+        v.parse_neighbors6("") == [] and v.parse_neighbors6(None) == [], "parse_neighbors6: an empty table is no entry"
+    )
+    check(
+        v._text6("2001:0DB8::0001%eth0") == "2001:db8::1"
+        and v._text6("10.0.0.1") == ""
+        and v._text6(None) == ""
+        and v._prefix6("2001:0db8:ff00::", 56) == "2001:db8:ff00::/56"
+        and v._prefix6("2001:DB8:EE00::/60", "") == "2001:db8:ee00::/60"
+        and v._prefix6("nonsense", 56) == "",
+        "_text6, _prefix6: an address and a delegated prefix in the compressed spelling, '' for anything else",
+    )
+
+    SUBNETS6 = {10: {"name": "lan6"}, 20: {"name": ""}, 30: {"name": "guest6"}}
+
+    def _subnet6_of(address):
+        for prefix, sid in (("2001:db8:1:", 10), ("2001:db8:2:", 20), ("2001:db8:3:", 30)):
+            if address.startswith(prefix):
+                return sid
+        return None
+
+    def _lease6(address, mac_hex="", duid_hex="", subnet_id=10, lease_type="IA_NA", prefix_len=128, hostname=""):
+        return {
+            "address": address,
+            "mac_hex": mac_hex,
+            "duid_hex": duid_hex,
+            "subnet_id": subnet_id,
+            "lease_type": lease_type,
+            "prefix_len": prefix_len,
+            "hostname": hostname,
+        }
+
+    def _res6(ident_hex, ident_type=0, addresses=(), prefixes=(), subnet_id=10, hostname=""):
+        return {
+            "ident_hex": ident_hex,
+            "ident_type": ident_type,
+            "addresses": addresses,
+            "prefixes": prefixes,
+            "subnet_id": subnet_id,
+            "hostname": hostname,
+        }
+
+    def _n(address, mac, state="REACHABLE", router=False, dev="eth0"):
+        return {
+            "address": address,
+            "dev": dev,
+            "mac": mac,
+            "state": state,
+            "router": router,
+            "link_local": address.startswith("fe80"),
+        }
+
+    def passive(leases=(), reservations=(), neighbors=(), ipv4=None, can6=lambda sid: True, **kw):
+        return v.passive_rows(
+            list(leases), list(reservations), list(neighbors), ipv4 or {}, _subnet6_of, can6, SUBNETS6, **kw
+        )
+
+    def brief(rows):
+        return [(r["who"], r["status"], [a["text"] for a in r["addresses"]]) for r in rows]
+
+    M1, M2, M3, M4 = "aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03", "aa:bb:cc:dd:ee:04"
+    DUID = "000100012345678aaabbccddee05"
+    DUID_TEXT = ":".join(DUID[i : i + 2] for i in range(0, len(DUID), 2))
+    rows6 = passive(
+        leases=[
+            _lease6("2001:0db8:0001::0010", mac_hex="AABBCCDDEE01", duid_hex="0001AA", hostname="laptop"),
+            _lease6("2001:db8:1::50", duid_hex=DUID, hostname="by-duid"),
+            _lease6("2001:db8:ff00::", duid_hex=DUID, lease_type="IA_PD", prefix_len=56),
+        ],
+        reservations=[_res6("AABBCCDDEE02", addresses=("2001:db8:1::20",), hostname="printer")],
+        neighbors=[
+            _n("2001:db8:1::10", M1),
+            _n("fe80::10", M1),
+            _n("2001:db8:1::50", "aa:bb:cc:dd:ee:05"),
+            _n("2001:db8:1::99", M3),
+            _n("fe80::3", M3),
+            _n("2001:db8:1::44", M4),
+            _n("fe80::1", "aa:bb:cc:dd:ee:fe", router=True),
+        ],
+        ipv4={M4: [{"ip": "10.1.0.44", "subnet": "lan"}]},
+    )
+    check(
+        brief(rows6)
+        == [
+            (M3, "unknown", ["2001:db8:1::99", "fe80::3"]),
+            ("aa:bb:cc:dd:ee:fe", "unknown", ["fe80::1"]),
+            (M4, "ipv4", ["2001:db8:1::44"]),
+            (M2, "reservation", ["2001:db8:1::20"]),
+            (M1, "lease", ["2001:db8:1::10", "fe80::10"]),
+            ("aa:bb:cc:dd:ee:05", "lease", ["2001:db8:1::50", "2001:db8:ff00::/56"]),
+        ],
+        f"passive_rows: one row for each DEVICE, the finding first: a device in the neighbor table that kea-dhcp6 does not know (got {brief(rows6)})",
+    )
+    by_who = {r["who"]: r for r in rows6}
+    check(
+        by_who[M1]["addresses"]
+        == [
+            {"text": "2001:db8:1::10", "link_local": False, "sources": ["lease", "neighbor"]},
+            {"text": "fe80::10", "link_local": True, "sources": ["neighbor"]},
+        ]
+        and by_who[M1]["hostname"] == "laptop"
+        and by_who[M1]["on_link"] is True
+        and by_who[M1]["link_local_only"] is False
+        and by_who[M1]["subnets"] == ["lan6"],
+        f"passive_rows: a lease kea-dhcp6 recorded a hardware address with is joined to that address's neighbor entries; its link-local address is beside it, never a device of its own (got {by_who[M1]})",
+    )
+    check(
+        by_who["aa:bb:cc:dd:ee:05"]["duids"] == [DUID_TEXT]
+        and by_who["aa:bb:cc:dd:ee:05"]["macs"] == ["aa:bb:cc:dd:ee:05"]
+        and by_who["aa:bb:cc:dd:ee:05"]["on_link"] is True,
+        "passive_rows: a lease kea-dhcp6 holds only by DUID is joined to its neighbor entry by the address, and a delegated prefix is shown with its length",
+    )
+    check(
+        by_who[M2]["on_link"] is False
+        and by_who[M2]["hostname"] == "printer"
+        and by_who[M2]["link_local_only"] is False,
+        "passive_rows: a reservation with no neighbor entry is listed as kea-dhcp6 knows it, not on the link",
+    )
+    check(
+        by_who[M4]["ipv4"] == [{"ip": "10.1.0.44", "subnet": "lan"}] and by_who[M4]["status"] == "ipv4",
+        "passive_rows: a device kea-dhcp6 does not know whose hardware address is an IPv4 client Jen knows links to it and is not unknown",
+    )
+    check(
+        by_who["aa:bb:cc:dd:ee:fe"]["link_local_only"] is True
+        and by_who["aa:bb:cc:dd:ee:fe"]["router"] is True
+        and by_who[M3]["link_local_only"] is False,
+        "passive_rows: a hardware address seen only at a link-local address is listed and marked so",
+    )
+    check(
+        [r["status"] for r in passive(neighbors=[_n("2001:db8:1::99", M3)], kea_read=False)] == ["unjudged"]
+        and [r["status"] for r in passive(neighbors=[_n("2001:db8:1::99", M3)], ipv4_read=False)] == ["unjudged"]
+        and [
+            r["status"]
+            for r in passive(
+                neighbors=[_n("2001:db8:1::99", M3)], ipv4={M3: [{"ip": "10.1.0.3", "subnet": ""}]}, ipv4_read=False
+            )
+        ]
+        == ["ipv4"]
+        and [r["status"] for r in passive(neighbors=[_n("2001:db8:1::99", M3)])] == ["unknown"],
+        "passive_rows: with kea-dhcp6 unread, or the IPv4 side unread, a device on the network is not judged: a failed read is never 'not from DHCP'",
+    )
+    only_10 = lambda sid: sid == 10  # noqa: E731 - an account restricted to IPv6 subnet 10
+    scoped6 = passive(
+        leases=[
+            _lease6("2001:db8:1::10", mac_hex="AABBCCDDEE01"),
+            _lease6("2001:db8:3::10", mac_hex="AABBCCDDEE03", subnet_id=30, hostname="hidden"),
+        ],
+        reservations=[_res6("AABBCCDDEE04", addresses=("2001:db8:9::4",), subnet_id=None, hostname="global")],
+        neighbors=[
+            _n("2001:db8:1::10", M1),
+            _n("fe80::10", M1),
+            _n("2001:db8:1::33", M3),
+            _n("2001:db8:3::10", M3),
+            _n("2001:db8:9::9", M2),
+            _n("fe80::2", M2),
+            _n("fe80::4", M4),
+        ],
+        can6=only_10,
+    )
+    check(
+        brief(scoped6) == [(M3, "unknown", ["2001:db8:1::33"]), (M1, "lease", ["2001:db8:1::10", "fe80::10"])],
+        f"passive_rows: scoped before anything is matched: a lease in a subnet the account may not see makes nothing known and is not listed; an address in no subnet and a device seen only at a link-local address are for accounts that see every subnet (got {brief(scoped6)})",
+    )
+    check(
+        not any("hidden" in str(r) or "2001:db8:3::10" in str(r) or "global" in str(r) for r in scoped6),
+        "passive_rows: nothing of a fact the account may not see is in any row",
+    )
+    asked_can6 = []
+    passive(
+        leases=[_lease6("2001:db8:3::10", subnet_id=30)],
+        reservations=[_res6("AABBCCDDEE04", subnet_id=None)],
+        neighbors=[_n("2001:db8:2::7", M2)],
+        can6=lambda sid: asked_can6.append(sid) or False,
+    )
+    check(
+        asked_can6[:3] == [30, None, 20] and passive(can6=lambda sid: False) == [],
+        f"passive_rows: a lease and a reservation are judged on their own subnet, a neighbor entry on the subnet its address is in (got {asked_can6})",
+    )
+
+    # the page: 404 while IPv6 is off in Jen, and every failed read is a sentence
+    world6 = {"on": False, "kea_error": None, "neigh": parsed6, "v4_error": None, "can6": lambda sid: True}
+    asked6 = []
+
+    def _read6(name, rows):
+        def _read(*a):
+            asked6.append(name)
+            if world6["kea_error"] is not None:
+                raise world6["kea_error"]
+            return rows
+
+        return _read
+
+    def _read4(macs):
+        asked6.append("leases4_of_macs")
+        if world6["v4_error"] is not None:
+            raise world6["v4_error"]
+        return {"AABBCCDDEEFE": [{"ip": "10.1.0.1", "subnet_id": 1}, {"ip": "10.2.0.1", "subnet_id": 2}]}
+
+    api6.ipv6_enabled = lambda: world6["on"]
+    api6.leases6 = _read6("leases6", [_lease6("2001:db8:1::10", mac_hex="AABBCCDDEE01", hostname="laptop")])
+    api6.reservations6 = _read6("reservations6", [])
+    api6.subnet6_map = lambda: SUBNETS6
+    api6.subnet6_for_ip = _subnet6_of
+    api6.can_access_subnet6 = lambda sid: world6["can6"](sid)
+    api6.can_access_subnet = lambda sid: sid in (1, None)
+    api6.leases4_of_macs = _read4
+    api6.reservations4 = lambda: [
+        {"ident_hex": "aabbccddee01", "ident_type": 0, "ip": "10.1.0.10", "subnet_id": 1},
+        {"ident_hex": "aabbccddee01", "ident_type": 1, "ip": "10.1.0.11", "subnet_id": 1},
+    ]
+    v._ipv6_on = v._ipv6_on_real
+    v._subnet_map = lambda: {1: {"name": "lan"}, 2: {"name": "guest"}}
+    v._neighbor_table6 = lambda: asked6.append("neigh6") or world6["neigh"]
+    v.render_template = lambda name, **kw: dict(kw, template=name)
+    try:
+        v.passive6()
+        aborted = None
+    except _Aborted as e:
+        aborted = e.code
+    check(
+        aborted == 404 and asked6 == [],
+        f"passive6: while IPv6 is off in Jen the page does not exist (404) and nothing is read (got {aborted}, {asked6})",
+    )
+    world6["on"] = True
+    page6 = v.passive6()
+    check(
+        page6["template"] == "network_discovery/passive6.html"
+        and page6["notes"] == []
+        and brief(page6["rows"])
+        == [("aa:bb:cc:dd:ee:fe", "ipv4", ["fe80::1"]), (M1, "lease", ["2001:db8:1::10", "fe80::10"])]
+        and page6["unknown_count"] == 0
+        and page6["on_link_count"] == 2
+        and page6["status_labels"] is v.PASSIVE_STATUS_LABELS,
+        f"passive6: with IPv6 on the page is what kea-dhcp6 knows beside the neighbor table, and a device that is an IPv4 client is not counted unknown (got {brief(page6['rows'])})",
+    )
+    check(
+        page6["rows"][0]["ipv4"] == [{"ip": "10.1.0.1", "subnet": "lan"}],
+        f"_ipv4_known: an IPv4 lease is linked only where the caller may see its IPv4 subnet (got {page6['rows'][0]['ipv4']})",
+    )
+    known4, read4 = v._ipv4_known({M1, ""})
+    check(
+        known4 == {M1: [{"ip": "10.1.0.10", "subnet": "lan"}]} and read4 is True and v._ipv4_known(set()) == ({}, True),
+        f"_ipv4_known: an IPv4 reservation by hardware address is an IPv4 client Jen knows; one by another identifier is not (got {known4})",
+    )
+    world6["kea_error"] = RuntimeError("kea-dhcp6 away marker-q285")
+    page6 = v.passive6()
+    check(
+        page6["notes"] == [v.PASSIVE_KEA_UNREAD]
+        and [r["status"] for r in page6["rows"]] == ["unjudged", "unjudged"]
+        and page6["unknown_count"] == 0
+        and "marker-q285" not in str(page6),
+        f"passive6: kea-dhcp6 unread: a device on the network is 'On the network', never 'not from DHCP', and the page says why (got {page6['notes']})",
+    )
+    world6["kea_error"] = None
+    world6["neigh"] = None
+    page6 = v.passive6()
+    check(
+        page6["notes"] == [v.PASSIVE_NEIGH_UNREAD] and brief(page6["rows"]) == [(M1, "lease", ["2001:db8:1::10"])],
+        "passive6: the neighbor table unread: the page says so and lists what kea-dhcp6 knows",
+    )
+    world6["neigh"] = parsed6
+    world6["v4_error"] = RuntimeError("kea-dhcp4 away")
+    page6 = v.passive6()
+    check(
+        page6["notes"] == [v.PASSIVE_V4_UNREAD] and [r["status"] for r in page6["rows"]] == ["unjudged", "lease"],
+        "passive6: the IPv4 side unread: a device kea-dhcp6 does not know is not judged, and the page says so",
+    )
+    world6["v4_error"] = None
+
+    # the read of the host: one command with a fixed argument list, no shell; a failure is None, never an empty table
+    ran6 = []
+
+    def _run6(command, **kwargs):
+        ran6.append((list(command), kwargs.get("shell")))
+        return types.SimpleNamespace(returncode=0, stdout=neigh6)
+
+    h = load_plugin()
+    h._ip_binary = lambda: "/sbin/ip"
+    h.subprocess = types.SimpleNamespace(run=_run6, TimeoutExpired=Exception)
+    check(
+        h._neighbor_table6() == parsed6 and ran6 == [(["/sbin/ip", "-6", "neigh", "show"], None)],
+        f"_neighbor_table6: `ip -6 neigh show`, list arguments, no shell (got {ran6})",
+    )
+    h.subprocess = types.SimpleNamespace(
+        run=lambda *a, **k: types.SimpleNamespace(returncode=1, stdout=""), TimeoutExpired=Exception
+    )
+    failed_read = h._neighbor_table6()
+    h._ip_binary = lambda: None
+    check(
+        failed_read is None and h._neighbor_table6() is None,
+        "_neighbor_table6: a failed command, or no `ip` command, is None (could not be read)",
+    )
+    source6 = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
+    check(
+        "IPv6Network" not in source6
+        and "AF_INET6" not in source6
+        and "ff02" not in source6.lower()
+        and source6.count('"-6"') == 1,
+        "plugin source: never a sweep: no IPv6 network object, no IPv6 socket, no multicast address, and the one `-6` is `ip -6 neigh show`",
+    )
+
+    # 1.5.0: the read of IPAM Lite's entries a scan is judged against asks for IPv4, and falls back on error 1054
+    class _DbErr(Exception):
+        pass
+
+    class _DbErrno(Exception):
+        errno = 1054
+
+    check(
+        v._is_unknown_column(_DbErr(1054, "Unknown column 'family' in 'where clause'"))
+        and v._is_unknown_column(_DbErrno())
+        and not v._is_unknown_column(_DbErr(1146, "x"))
+        and not v._is_unknown_column(Exception()),
+        "_is_unknown_column: 1054 by args[0] or by errno, nothing else",
+    )
+
+    class IpamDB(FakeDB):
+        """IPAM Lite's table: a statement that names `family` is refused with `refuse` (an IPAM Lite before 1.10.0), every other answers."""
+
+        def __init__(self, rows, refuse=None, then=None):
+            super().__init__(answer=lambda sql, params: rows)
+            self.refuse, self.then = refuse, then
+
+        def execute(self, sql, params=()):
+            super().execute(sql, params)
+            if "family" in self.sql and self.refuse is not None:
+                raise self.refuse
+            if "family" not in self.sql and self.then is not None:
+                raise self.then
+
+        def close(self):
+            pass
+
+    ipam_rows = [
+        {"ip": "10.0.0.5", "mac": "AA:BB:CC:DD:EE:05", "label": "nas", "entry_status": "static"},
+        {"ip": "10.0.0.6", "mac": None, "label": "", "entry_status": "planned"},
+    ]
+    want_ipam = ({"10.0.0.5": "nas", "10.0.0.6": ""}, {"aa:bb:cc:dd:ee:05": "nas"})
+    new_ipam = IpamDB(ipam_rows)
+    v._get_db = lambda: new_ipam
+    check(
+        v._load_ipam(7, strict=True) == want_ipam
+        and len(new_ipam.log) == 1
+        and "WHERE subnet_kind='kea' AND subnet_id=%s AND family=4 AND entry_status IN ('static','planned')"
+        in new_ipam.log[0][0]
+        and new_ipam.log[0][1] == (7,),
+        f"_load_ipam: with IPAM Lite 1.10.0 the one read asks for family=4 (got {new_ipam.log})",
+    )
+    for label, exc in (("args[0]", _DbErr(1054, "Unknown column 'family'")), ("errno", _DbErrno("unknown column"))):
+        old_ipam = IpamDB(ipam_rows, refuse=exc)
+        v._get_db = lambda old_ipam=old_ipam: old_ipam
+        check(
+            v._load_ipam(7, strict=True) == want_ipam
+            and len(old_ipam.log) == 2
+            and "family" not in old_ipam.log[1][0]
+            and old_ipam.log[1][0] == old_ipam.log[0][0].replace(" AND family=4", "")
+            and old_ipam.log[1][1] == (7,),
+            f"_load_ipam: error 1054 ({label}) is an IPAM Lite before 1.10.0: the read it always was, once (got {[s for s, _p in old_ipam.log]})",
+        )
+    for label, db in (
+        ("an error that is not 1054", IpamDB(ipam_rows, refuse=_DbErr(2013, "Lost connection"))),
+        (
+            "the read without family failing",
+            IpamDB(ipam_rows, refuse=_DbErr(1054, "Unknown column"), then=_DbErr(2013, "Lost connection")),
+        ),
+    ):
+        v._get_db = lambda db=db: db
+        try:
+            v._load_ipam(7, strict=True)
+            raised6 = None
+        except v._CrossReferenceFailed as e:
+            raised6 = str(e)
+        check(
+            bool(raised6) and len(db.log) == (1 if db.then is None else 2) and v._load_ipam(7) == ({}, {}),
+            f"_load_ipam: {label} is a failed read for a scan, never an empty answer (got {raised6!r})",
+        )
+    not_installed = IpamDB(ipam_rows, refuse=_DbErr(1146, "Table 'jen.ipam_static_entries' doesn't exist"))
+    v._get_db = lambda: not_installed
+    check(
+        v._load_ipam(7, strict=True) == ({}, {}) and len(not_installed.log) == 1,
+        "_load_ipam: IPAM Lite not installed (error 1146) is still an empty answer, and is not retried",
+    )
+
+    # the templates and the manifest
+    if jinja2 is not None:
+        env6 = jinja2.Environment(
+            loader=jinja2.DictLoader(
+                {
+                    "base.html": "{% block title %}{% endblock %}{% block content %}{% endblock %}",
+                    "_investigate.html": "{% macro investigate_link(who, style) %}[investigate {{ who }}]{% endmacro %}",
+                    "passive6.html": pathlib.Path(ROOT, "templates", "network_discovery", "passive6.html").read_text(
+                        encoding="utf-8"
+                    ),
+                    "index.html": pathlib.Path(ROOT, "templates", "network_discovery", "index.html").read_text(
+                        encoding="utf-8"
+                    ),
+                }
+            ),
+            autoescape=True,
+            undefined=jinja2.StrictUndefined,
+        )
+        env6.filters["utcfmt"] = lambda value: str(value)
+        env6.globals.update(
+            icon=lambda *a, **k: "", csrf_token=lambda: "t", url_for=lambda endpoint, **k: "/" + endpoint, csp_nonce="n"
+        )
+
+        def page_of(rows, notes=()):
+            return env6.get_template("passive6.html").render(
+                rows=rows,
+                notes=list(notes),
+                unknown_count=sum(1 for r in rows if r["status"] == "unknown"),
+                on_link_count=sum(1 for r in rows if r["on_link"]),
+                status_labels=v.PASSIVE_STATUS_LABELS,
+                status_icons=v.PASSIVE_STATUS_ICONS,
+            )
+
+        html6 = page_of(rows6)
+        check(
+            html6.count("<tr data-status=") == 6
+            and html6.count('<tr data-status="unknown">') == 2
+            and 'data-nd6-unknown="2"' in html6
+            and html6.count("[investigate ") == 6
+            and "On the network, not from DHCP" in html6
+            and "2001:db8:ff00::/56" in html6
+            and "link-local address only" in html6
+            and "not in the neighbor table" in html6
+            and "10.1.0.44" in html6
+            and "data-nd6-empty" not in html6,
+            "passive6.html: a row for each device with its status, the Investigate link, the delegated prefix with its length and the IPv4 client it links to",
+        )
+        empty6 = page_of([], notes=[v.PASSIVE_KEA_UNREAD, "a <b>note</b>"])
+        check(
+            "data-nd6-empty" in empty6
+            and empty6.count("data-nd6-note") == 2
+            and "a &lt;b&gt;note&lt;/b&gt;" in empty6
+            and 'data-nd6-unknown="0"' in empty6,
+            "passive6.html: with nothing to show it says so, and each note is printed once, escaped",
+        )
+        index_src = pathlib.Path(ROOT, "templates", "network_discovery", "index.html").read_text(encoding="utf-8")
+        check(
+            index_src.count('data-nd-note="ipv6"') == 1
+            and index_src.count("url_for('network_discovery.passive6')") == 1
+            and '{% if ipv6_enabled %}\n<div class="alert alert-info" data-nd-note="ipv6">' in index_src,
+            "index.html: the one link to the IPv6 page is in the note drawn only while IPv6 is on in Jen",
+        )
+    manifest6 = json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
+    check(
+        manifest6["version"] == "1.5.0" and manifest6["requires_jen"] == "7.4.0" and manifest6["plugin_api"] == 3,
+        f"manifest: 1.5.0 needs Jen 7.4.0 (it imports the IPv6 names); plugin_api is unchanged (got {manifest6['version']}, {manifest6['requires_jen']})",
+    )
 
     if failures:
         print(f"\n{len(failures)} check(s) failed")

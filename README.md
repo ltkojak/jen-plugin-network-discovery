@@ -2,7 +2,7 @@
 
 Scan your subnets and account for every device on them. Finds every live host on a subnet, records its MAC where the network allows it, and names what each one is — a Kea lease or reservation, the subnet's own gateway/DNS/Kea/Jen addresses, an IPAM Lite entry, a device Jen has seen before, or one you marked known — so only what's genuinely unaccounted for is *unknown*, and a Jen alert fires only for an unknown device the previous scan hadn't seen.
 
-> **IPv4 only.** As of Jen v5.0's IPv6 rollout, active scanning here only covers IPv4 subnets — there's no IPv6 equivalent of an address-space sweep at homelab scale. IPv6 devices are visible on Jen's own Devices page (read from Kea's lease table directly, not scanned) instead. This isn't a bug or a gap to report — it's a deliberate v5.0 scope decision.
+> **Sweeps IPv4 only.** The scan covers IPv4 subnets: an IPv6 prefix is far too large to scan, and nothing in this plugin ever tries (a source test refuses any walk of an IPv6 prefix, any IPv6 probe and any multicast address). For IPv6 there is a **passive view** (1.5.0, Jen 7.4.0, shown while IPv6 is on in Jen) under **Network → Discovery → IPv6 on the network**: the hosts kea-dhcp6 knows (its leases and reservations) beside the IPv6 neighbor table of the Jen host (`ip -6 neigh show`). It sends nothing. A device in the neighbor table that kea-dhcp6 does not know is marked *On the network, not from DHCP*, with its hardware address and, where Jen knows an IPv4 client of the same hardware address, a link to it. A link-local address (`fe80::/10`) is shown as such beside the device's known addresses and is never counted as a device of its own.
 
 ## Requirements
 

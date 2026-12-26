@@ -55,7 +55,7 @@
 </style>
 
 {% if ipv6_enabled %}
-<div class="alert alert-info">{{ icon("info") }} Network Discovery scans IPv4 subnets only — the nmap sweep here doesn't cover IPv6 space. IPv6 devices show up on <a href="/devices?view=v6">Devices</a> instead, read from Kea's own lease table.</div>
+<div class="alert alert-info" data-nd-note="ipv6">{{ icon("info") }} Network Discovery sweeps IPv4 subnets only: an IPv6 prefix is far too large to scan, and nothing here ever tries. For IPv6 there is a passive view, which sends nothing: <a href="{{ url_for('network_discovery.passive6') }}">IPv6 on the network</a> lists the hosts kea-dhcp6 knows beside the IPv6 neighbor table of the Jen host, and marks a device that is on the network and not from DHCP.</div>
 {% endif %}
 
 {% if not scanner_ok %}

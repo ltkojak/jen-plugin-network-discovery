@@ -1,0 +1,86 @@
+{% extends "base.html" %}
+{% from '_investigate.html' import investigate_link %}
+{% block title %}Network Discovery: IPv6{% endblock %}
+{% block content_class %}content--wide{% endblock %}
+{% block content %}
+<a class="back-link" href="{{ url_for('network_discovery.index') }}">&larr; Network Discovery</a>
+
+<style>
+/* v1.5.0 - the IPv6 page; static declarations live here, as on the plugin's two pages before it */
+.nd6-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+.nd6-summary{display:flex;gap:28px;flex-wrap:wrap;margin-bottom:4px}
+.nd6-num{font-size:22px;font-weight:700}
+.nd6-cap{font-size:12px;color:var(--text-muted)}
+.nd6-warn{color:var(--warning)}
+.nd6-ok{color:var(--success)}
+.nd6-addr{display:block}
+.nd6-tag{font-size:11px;color:var(--text-muted);margin-left:6px}
+.nd6-flush{padding:0}
+.nd6-empty{padding:28px;text-align:center;color:var(--text-muted)}
+</style>
+
+<div class="page-header nd6-head">
+    <div>
+        <h1>{{ icon("search", "ico-lg") }} IPv6 on the network</h1>
+        <p>A passive view. Nothing is scanned and nothing is sent: an IPv6 prefix is far too large to sweep. The list is what kea-dhcp6 knows, beside the devices the Jen host has in its IPv6 neighbor table.</p>
+    </div>
+</div>
+
+{% for note in notes %}
+<div class="alert alert-warning" data-nd6-note>{{ icon("triangle-alert") }} {{ note }}</div>
+{% endfor %}
+
+<div class="card">
+    <div class="nd6-summary">
+        <div><div class="nd6-num">{{ rows | length }}</div><div class="nd6-cap">devices</div></div>
+        <div><div class="nd6-num">{{ on_link_count }}</div><div class="nd6-cap">in the neighbor table</div></div>
+        <div><div class="nd6-num {{ 'nd6-warn' if unknown_count else 'nd6-ok' }}" data-nd6-unknown="{{ unknown_count }}">{{ unknown_count }}</div><div class="nd6-cap">on the network, not from DHCP</div></div>
+    </div>
+    <p class="form-hint">The neighbor table holds only devices on a link the Jen host is attached to that it has exchanged traffic with, so a device missing from it may still be there. A device that configures its own addresses (SLAAC, privacy addresses) and asks kea-dhcp6 for none appears here by its hardware address and nowhere in Kea. A link-local address (fe80::/10) is marked; every IPv6 device has one, and it is shown with the device it belongs to.</p>
+</div>
+
+<div class="card nd6-flush">
+{% if not rows %}
+<div class="nd6-empty" data-nd6-empty>Nothing to show in the IPv6 subnets you can see.</div>
+{% else %}
+<div class="table-wrap">
+<table class="rowlist" id="nd6-table">
+    <thead><tr>
+        <th>Device</th>
+        <th>IPv6 addresses</th>
+        <th>IPv6 subnet</th>
+        <th>Status</th>
+        <th>IPv4</th>
+        <th></th>
+    </tr></thead>
+    <tbody>
+    {% for r in rows %}
+    <tr data-status="{{ r.status }}">
+        <td data-m="primary">
+            {{ r.hostname or r.who }}
+            {% for mac in r.macs %}<span class="small muted mono nd6-addr">{{ mac }}</span>{% endfor %}
+            {% if not r.macs %}{% for duid in r.duids %}<span class="small muted mono nd6-addr">DUID {{ duid }}</span>{% endfor %}{% endif %}
+        </td>
+        <td data-m="secondary" class="small mono">
+            {% for a in r.addresses %}<span class="nd6-addr">{{ a.text }}{% if a.link_local %}<span class="nd6-tag">link-local</span>{% endif %}{% if 'neighbor' in a.sources and a.sources | length > 1 %}<span class="nd6-tag">also in the neighbor table</span>{% endif %}</span>{% else %}—{% endfor %}
+        </td>
+        <td data-m="hide">{{ r.subnets | join(", ") or "—" }}</td>
+        <td data-m="badge" class="{% if r.status == 'unknown' %}warn{% elif r.status in ('lease', 'reservation') %}ok{% endif %}">
+            {{ icon(status_icons.get(r.status, "circle")) }} {{ status_labels.get(r.status, r.status) }}
+            {% if r.router %}<span class="nd6-tag">router</span>{% endif %}
+            {% if r.link_local_only %}<span class="nd6-tag">link-local address only</span>{% endif %}
+            {% if r.status in ('lease', 'reservation') and not r.on_link %}<span class="nd6-tag">not in the neighbor table</span>{% endif %}
+        </td>
+        <td data-m="hide" class="small">
+            {% for hit in r.ipv4 %}<span class="nd6-addr mono">{{ hit.ip }}{% if hit.subnet %}<span class="nd6-tag">{{ hit.subnet }}</span>{% endif %}</span>{% else %}—{% endfor %}
+        </td>
+        <td data-m="trailing">{{ investigate_link(r.who, "icon") }}</td>
+    </tr>
+    {% endfor %}
+    </tbody>
+</table>
+</div>
+{% endif %}
+</div>
+
+{% endblock %}
