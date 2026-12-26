@@ -16,8 +16,8 @@ Scan your subnets and account for every device on them. Finds every live host on
 
 Jen runs as an unprivileged service user, so nmap can't send raw packets — `nmap -sn` degrades to TCP connect() probes (ports 22, 80, 443, 445, 3389, 8080, 8443, 9100) and reports no MAC addresses. The plugin compensates:
 
-- **On a subnet the Jen host is directly attached to**, each probe makes the kernel ARP for the target first, and every host that exists answers ARP whether or not it answers TCP. Right after the sweep the plugin reads the kernel neighbour table (`ip -4 neigh`): every freshly-reachable entry in the subnet is a found host, with its MAC, even if nmap itself saw nothing.
-- **On a routed subnet** there are no neighbour entries, so only hosts answering one of the probed ports are found, without MACs.
+- **On a subnet the Jen host is directly attached to**, each probe makes the kernel ARP for the target first, and every host that exists answers ARP whether or not it answers TCP. Right after the sweep the plugin reads the kernel neighbor table (`ip -4 neigh`): every freshly-reachable entry in the subnet is a found host, with its MAC, even if nmap itself saw nothing.
+- **On a routed subnet** there are no neighbor entries, so only hosts answering one of the probed ports are found, without MACs.
 
 The MAC is what makes the cross-reference reliable: a known device whose lease IP changed since the last scan is still recognised by MAC instead of being flagged every time.
 

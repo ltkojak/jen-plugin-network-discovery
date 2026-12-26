@@ -16,12 +16,12 @@ and how they're handled:
   * On a subnet the Jen host is directly attached to, every one of
     those connect() attempts makes the kernel ARP for the target first
     — and every host that exists answers ARP whether or not it answers
-    TCP. So right after the sweep, the kernel neighbour table holds a
+    TCP. So right after the sweep, the kernel neighbor table holds a
     fresh (REACHABLE) entry, with MAC, for every live host on that
     link. `_neighbour_table()` reads it: REACHABLE entries inside the
     CIDR are added as found hosts even when nmap saw nothing, and any
     non-failed entry supplies the MAC for a host nmap did see.
-  * On a routed subnet there are no neighbour entries for it, so only
+  * On a routed subnet there are no neighbor entries for it, so only
     hosts answering one of the probed ports are found, without MACs.
 
 What a found host is (v1.1.0)
@@ -134,7 +134,7 @@ _TIMEOUT_BASE_S = 60
 _TIMEOUT_PER_HOST_S = 0.125
 _TIMEOUT_CAP_S = 900
 
-# Neighbour-table states that mean "the kernel just heard from this MAC".
+# Neighbor-table states that mean "the kernel just heard from this MAC".
 # STALE is deliberately NOT here for adding hosts — a STALE entry can
 # outlive the device by hours — but it still supplies a MAC for a host
 # nmap independently confirmed is up.
@@ -422,7 +422,7 @@ def _neighbour_table(network, strict=False):
     try:
         result = subprocess.run([ip_bin, "-4", "neigh", "show"], capture_output=True, text=True, timeout=10)
     except Exception as e:
-        logger.warning(f"Network Discovery: could not read the neighbour table: {e}")
+        logger.warning(f"Network Discovery: could not read the neighbor table: {e}")
         if strict:
             raise _CrossReferenceFailed("the Jen host's neighbor table") from e
         return {}
@@ -433,12 +433,12 @@ def _neighbour_table(network, strict=False):
     return _parse_neighbours(result.stdout, network)
 
 
-def _merge_neighbours(hosts, neighbours):
-    """Attach MACs from the neighbour table to hosts nmap found, and add
+def _merge_neighbours(hosts, neighbors):
+    """Attach MACs from the neighbor table to hosts nmap found, and add
     hosts the kernel just heard from that nmap missed (no open probe
     port). Pure; see the module docstring for why this is sound."""
     by_ip = {h["ip"]: h for h in hosts}
-    for ip, (mac, state) in neighbours.items():
+    for ip, (mac, state) in neighbors.items():
         if ip in by_ip:
             if not by_ip[ip]["mac"]:
                 by_ip[ip]["mac"] = mac
@@ -448,7 +448,7 @@ def _merge_neighbours(hosts, neighbours):
 
 
 def _scan_subnet(cidr):
-    """Scan a subnet with nmap, enriched from the neighbour table.
+    """Scan a subnet with nmap, enriched from the neighbor table.
     Returns {"hosts": [{ip, mac, hostname}]} or {"error": str}."""
     if not _nmap_available():
         return {"error": "nmap is not installed on the Jen host"}
@@ -476,10 +476,10 @@ def _scan_subnet(cidr):
 
     hosts = _parse_nmap_greppable(result.stdout)
     try:
-        neighbours = _neighbour_table(network, strict=True)
+        neighbors = _neighbour_table(network, strict=True)
     except _CrossReferenceFailed as e:
         return {"error": _NOT_CLASSIFIED.format(what=e)}
-    return {"hosts": _merge_neighbours(hosts, neighbours)}
+    return {"hosts": _merge_neighbours(hosts, neighbors)}
 
 
 # ── What Jen knows ────────────────────────────────────────────────────────────
