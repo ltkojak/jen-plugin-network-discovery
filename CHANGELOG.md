@@ -1,5 +1,13 @@
 # Network Discovery Plugin — Changelog
 
+## [1.5.2] - 2026-12-28
+
+A patch release, for the light theme. `requires_jen` (7.4.0) and `plugin_api` (3) are unchanged. No migration.
+
+### Readable in the light theme
+
+The link in the note about IPv6 on the overview measured 3.8:1 against its blue box; it is now the theme's ink for that box, underlined. The yellow warning text of the plugin's pages (the scan's warning line, the warning counts and the IPv6 view's) now uses the theme's warning ink.
+
 ## [1.5.1] - 2026-12-26
 
 A documentation release: the code is that of 1.5.0 apart from comments and one log message. `requires_jen` (7.4.0) and `plugin_api` (3) are unchanged. No migration.
@@ -38,7 +46,7 @@ A source test (`tests/test_q285_plugins_pure.py::TestDiscoveryNeverSweeps`, in J
 
 ### The read of IPAM Lite's entries names its family
 
-From IPAM Lite 1.10.0 its table also holds entries of IPv6 subnets. An IPv6 subnet id and an IPv4 subnet id are two numberings, and a scan is of an IPv4 subnet: with IPAM Lite 1.10.0 installed, an entry for an address in IPv6 subnet 1 would have been read as an entry of IPv4 subnet 1, and a scanned host could have been classified by it. The read a scan is judged against now asks for IPv4 (`family=4`). An IPAM Lite before 1.10.0 has no such column (MySQL error 1054) and holds IPv4 only; there the read falls back to the one it always was, so the two plugins can be updated in either order. (Corrected in 1.5.1: that does not let the two be updated in either order. Update this plugin before IPAM Lite 1.10.0 or at the same time, because an earlier copy of this plugin reads IPAM's IPv6 entries as IPv4 ones.) Any other failure of the read is still a failed read, and a scan stops on it as before.
+From IPAM Lite 1.10.0 its table also holds entries of IPv6 subnets. An IPv6 subnet id and an IPv4 subnet id are two numberings, and a scan is of an IPv4 subnet: with IPAM Lite 1.10.0 installed, an entry for an address in IPv6 subnet 1 would have been read as an entry of IPv4 subnet 1, and a scanned host could have been classified by it. The read a scan is judged against now asks for IPv4 (`family=4`). An IPAM Lite before 1.10.0 has no such column (MySQL error 1054) and holds IPv4 only; there the read falls back to the one it always was, so this version works beside an older IPAM Lite. (Corrected in 1.5.1: that does not let the two be updated in either order. Update this plugin before IPAM Lite 1.10.0 or at the same time, because an earlier copy of this plugin reads IPAM's IPv6 entries as IPv4 ones.) Any other failure of the read is still a failed read, and a scan stops on it as before.
 
 ## [1.4.0] - 2026-12-05
 

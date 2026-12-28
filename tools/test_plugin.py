@@ -2461,8 +2461,8 @@ def main():
         )
     manifest6 = json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
     check(
-        manifest6["version"] == "1.5.1" and manifest6["requires_jen"] == "7.4.0" and manifest6["plugin_api"] == 3,
-        f"manifest: 1.5.1 needs Jen 7.4.0 (it imports the IPv6 names); plugin_api is unchanged (got {manifest6['version']}, {manifest6['requires_jen']})",
+        manifest6["version"] == "1.5.2" and manifest6["requires_jen"] == "7.4.0" and manifest6["plugin_api"] == 3,
+        f"manifest: 1.5.2 needs Jen 7.4.0 (it imports the IPv6 names); plugin_api is unchanged (got {manifest6['version']}, {manifest6['requires_jen']})",
     )
 
     if failures:

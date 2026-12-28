@@ -35,14 +35,15 @@
 /* v1.3.7 - a card brings a 16px bottom margin of its own (Jen's .card), which on top of the grid's row gap made the rows
    32px apart and the columns 16px. The grid's gap is the one gap. */
 .nd-cd5a1e .card{margin-bottom:0}
-.nd-d0c748{font-size:12px;color:var(--warning);margin-bottom:12px}
+.nd-d0c748{font-size:12px;color:var(--warning-ink,var(--warning));margin-bottom:12px}
 .nd-f90a4f{font-size:11px;color:var(--primary)}
 .nd-fc84e9{display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:8px 12px;margin-bottom:12px}
 /* v1.3.7 - the right of a card's header: its two controls, and under them what the newest scan was */
 .nd-side{display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin-left:auto}
 .nd-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .nd-num22{font-size:22px;font-weight:700}
-.nd-c-warn{color:var(--warning)}
+.nd-c-warn{color:var(--warning-ink,var(--warning))}
+[data-nd-note="ipv6"] a{color:var(--primary-ink,var(--primary));text-decoration:underline}
 .nd-c-ok{color:var(--success)}
 .nd-c-muted{color:var(--text-muted)}
 {% if first_run %}
