@@ -43,7 +43,7 @@
 .nd-actions{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
 .nd-num22{font-size:22px;font-weight:700}
 .nd-c-warn{color:var(--warning-ink,var(--warning))}
-[data-nd-note="ipv6"] a{color:var(--primary-ink,var(--primary));text-decoration:underline}
+.nd-note-link{color:var(--primary-ink,var(--primary));text-decoration:underline}
 .nd-c-ok{color:var(--success)}
 .nd-c-muted{color:var(--text-muted)}
 {% if first_run %}
@@ -56,7 +56,7 @@
 </style>
 
 {% if ipv6_enabled %}
-<div class="alert alert-info" data-nd-note="ipv6">{{ icon("info") }} Network Discovery sweeps IPv4 subnets only: an IPv6 prefix is far too large to scan, and nothing here ever tries. For IPv6 there is a passive view, which sends nothing: <a href="{{ url_for('network_discovery.passive6') }}">IPv6 on the network</a> lists the hosts kea-dhcp6 knows beside the IPv6 neighbor table of the Jen host, and marks a device that is on the network and not from DHCP.</div>
+<div class="alert alert-info" data-nd-note="ipv6">{{ icon("info") }} Network Discovery sweeps IPv4 subnets only: an IPv6 prefix is far too large to scan, and nothing here ever tries. For IPv6 there is a passive view, which sends nothing: <a class="nd-note-link" href="{{ url_for('network_discovery.passive6') }}">IPv6 on the network</a> lists the hosts kea-dhcp6 knows beside the IPv6 neighbor table of the Jen host, and marks a device that is on the network and not from DHCP.</div>
 {% endif %}
 
 {% if not scanner_ok %}
