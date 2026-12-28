@@ -6,7 +6,7 @@ A patch release, for the light theme. `requires_jen` (7.4.0) and `plugin_api` (3
 
 ### Readable in the light theme
 
-The link in the note about IPv6 on the overview measured 3.8:1 against its blue box; it is now the theme's ink for that box, underlined. The yellow warning text of the plugin's pages (the scan's warning line, the warning counts and the IPv6 view's) now uses the theme's warning ink.
+The link in the note about IPv6 on the overview measured 3.8:1 against its blue box; it is now the theme's ink for that box, underlined. With IPv6 off the page is unchanged.
 
 ## [1.5.1] - 2026-12-26
 
